@@ -175,6 +175,11 @@ BEGIN
             JOIN reservasi_kamar rk ON rtm.reservasi_kamar_id = rk.id
             SET rtm.is_aktif = NULL
             WHERE rk.reservasi_id = NEW.id;
+
+            UPDATE pembayaran
+            SET status_bayar = 'refund'
+            WHERE reservasi_id = NEW.id
+              AND status_bayar = 'berhasil';
         END IF;
     END IF;
 END$$
@@ -211,6 +216,11 @@ BEGIN
         RESIGNAL;
     END;
 
+    IF p_check_in < CURDATE() THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Tanggal check-in tidak boleh di masa lalu.';
+    END IF;
+
     IF p_check_out <= p_check_in THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'Tanggal check-out harus lebih besar dari tanggal check-in.';
@@ -231,12 +241,15 @@ BEGIN
             SET MESSAGE_TEXT = 'Kamar tidak ditemukan.';
     END IF;
 
-    IF v_status_kamar = 'perbaikan' THEN
+    IF v_status_kamar IN ('perbaikan', 'kotor') THEN
         SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Kamar sedang dalam perbaikan dan tidak tersedia.';
+            SET MESSAGE_TEXT = 'Kamar sedang dalam perbaikan atau belum siap huni.';
     END IF;
 
-    SET p_kode_booking = CONCAT('RSV-', DATE_FORMAT(NOW(), '%Y%m%d'), '-', LPAD(FLOOR(RAND() * 999999), 6, '0'));
+    REPEAT
+        SET p_kode_booking = CONCAT('RSV-', DATE_FORMAT(NOW(), '%Y%m%d'), '-', LPAD(FLOOR(RAND() * 999999), 6, '0'));
+    UNTIL NOT EXISTS (SELECT 1 FROM reservasi WHERE kode_booking = p_kode_booking)
+    END REPEAT;
 
     INSERT INTO reservasi (kode_booking, tamu_id, created_by_user_id, status, batas_bayar, total_tagihan, catatan_khusus, created_at)
     VALUES (p_kode_booking, p_tamu_id, p_actor_user_id, 'menunggu_bayar', DATE_ADD(NOW(), INTERVAL 2 HOUR), 0, p_catatan, NOW());
@@ -324,6 +337,7 @@ BEGIN
     DECLARE v_batas DATETIME;
     DECLARE v_tagihan DECIMAL(14,2);
     DECLARE v_sudah_bayar DECIMAL(14,2);
+    DECLARE v_sisa_tagihan DECIMAL(14,2);
     DECLARE v_kwitansi VARCHAR(30);
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
@@ -354,14 +368,28 @@ BEGIN
             SET MESSAGE_TEXT = 'Batas waktu pembayaran 2 jam telah habis. Reservasi kedaluwarsa.';
     END IF;
 
-    SET v_kwitansi = CONCAT('KW-', DATE_FORMAT(NOW(), '%Y%m%d%H%i%s'), '-', p_reservasi_id);
+    SELECT COALESCE(SUM(jumlah_bayar), 0) INTO v_sudah_bayar
+    FROM pembayaran
+    WHERE reservasi_id = p_reservasi_id AND status_bayar = 'berhasil';
+
+    SET v_sisa_tagihan = GREATEST(0, v_tagihan - v_sudah_bayar);
+
+    IF v_sisa_tagihan <= 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Tagihan reservasi ini sudah lunas.';
+    END IF;
+
+    IF p_jumlah_bayar > v_sisa_tagihan THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Nominal pembayaran melebihi sisa tagihan yang harus dibayar.';
+    END IF;
+
+    SET v_kwitansi = CONCAT('KW-', DATE_FORMAT(NOW(), '%Y%m%d%H%i%s'), '-', p_reservasi_id, '-', LPAD(FLOOR(RAND() * 999), 3, '0'));
 
     INSERT INTO pembayaran (reservasi_id, processed_by_user_id, nomor_kwitansi, metode_bayar, jumlah_bayar, waktu_bayar, status_bayar)
     VALUES (p_reservasi_id, p_actor_user_id, v_kwitansi, p_metode_bayar, p_jumlah_bayar, NOW(), 'berhasil');
 
-    SELECT COALESCE(SUM(jumlah_bayar), 0) INTO v_sudah_bayar
-    FROM pembayaran
-    WHERE reservasi_id = p_reservasi_id AND status_bayar = 'berhasil';
+    SET v_sudah_bayar = v_sudah_bayar + p_jumlah_bayar;
 
     IF v_sudah_bayar >= v_tagihan AND v_status = 'menunggu_bayar' THEN
         UPDATE reservasi SET status = 'dikonfirmasi' WHERE id = p_reservasi_id;
@@ -380,6 +408,9 @@ CREATE PROCEDURE sp_ubah_status_reservasi(
 )
 BEGIN
     DECLARE v_status_lama VARCHAR(20);
+    DECLARE v_batas DATETIME;
+    DECLARE v_tagihan DECIMAL(14,2);
+    DECLARE v_sudah_bayar DECIMAL(14,2);
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
@@ -392,7 +423,11 @@ BEGIN
 
     START TRANSACTION;
 
-    SELECT status INTO v_status_lama FROM reservasi WHERE id = p_reservasi_id FOR UPDATE;
+    SELECT status, batas_bayar, total_tagihan
+    INTO v_status_lama, v_batas, v_tagihan
+    FROM reservasi
+    WHERE id = p_reservasi_id
+    FOR UPDATE;
 
     IF v_status_lama IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reservasi tidak ditemukan.';
@@ -402,12 +437,29 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Check-in hanya diizinkan untuk reservasi berstatus dikonfirmasi.';
     END IF;
 
-    IF p_status_baru = 'check_out' AND v_status_lama <> 'check_in' THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Check-out hanya diizinkan untuk tamu yang sedang check-in.';
+    IF p_status_baru = 'check_out' THEN
+        IF v_status_lama <> 'check_in' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Check-out hanya diizinkan untuk tamu yang sedang check-in.';
+        END IF;
+
+        SELECT COALESCE(SUM(jumlah_bayar), 0) INTO v_sudah_bayar
+        FROM pembayaran
+        WHERE reservasi_id = p_reservasi_id AND status_bayar = 'berhasil';
+
+        IF v_sudah_bayar < v_tagihan THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Check-out ditolak karena masih terdapat sisa tagihan yang belum dilunasi.';
+        END IF;
     END IF;
 
-    IF p_status_baru = 'batal' AND v_status_lama IN ('check_in', 'check_out', 'kedaluwarsa') THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reservasi yang sudah check-in/out tidak dapat dibatalkan.';
+    IF p_status_baru = 'batal' THEN
+        IF v_status_lama IN ('check_in', 'check_out', 'kedaluwarsa') THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reservasi yang sudah check-in/out tidak dapat dibatalkan.';
+        END IF;
+
+        IF v_status_lama = 'menunggu_bayar' AND NOW() > v_batas THEN
+            UPDATE reservasi SET status = 'kedaluwarsa' WHERE id = p_reservasi_id;
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Batas waktu pembayaran 2 jam telah habis. Status diubah menjadi kedaluwarsa.';
+        END IF;
     END IF;
 
     UPDATE reservasi SET status = p_status_baru WHERE id = p_reservasi_id;
@@ -445,7 +497,10 @@ SELECT
     CONCAT(LEFT(nik, 4), '********', RIGHT(nik, 4)) AS nik_samaran,
     nama_lengkap,
     CONCAT(LEFT(email, 3), '***@', SUBSTRING_INDEX(email, '@', -1)) AS email_samaran,
-    CONCAT(LEFT(no_hp, 4), '****', RIGHT(no_hp, 3)) AS no_hp_samaran,
+    CASE
+        WHEN CHAR_LENGTH(no_hp) >= 8 THEN CONCAT(LEFT(no_hp, 4), '****', RIGHT(no_hp, 3))
+        ELSE '********'
+    END AS no_hp_samaran,
     created_at
 FROM tamu;
 

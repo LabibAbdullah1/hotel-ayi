@@ -1,58 +1,145 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# Hotel Ayi - Sistem Informasi Reservasi Hotel
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Sistem informasi reservasi dan operasional hotel bintang 3 berbasis **Database-First Architecture** (`db_reservasi_hotel`) menggunakan **Laravel**, **MariaDB / MySQL**, **Inertia.js**, **React**, **TypeScript**, dan **Tailwind CSS**.
 
-## About Laravel
+Seluruh aturan bisnis kritikal seperti pencegahan bentrok kamar (*race condition*), kalkulasi tarif dinamis lintas musim, sinkronisasi total tagihan, validasi pembayaran, pembatalan otomatis pesanan kedaluwarsa, serta log audit dikelola langsung oleh RDBMS melalui Constraints, Triggers, Stored Procedures, Functions, Views, dan Event Scheduler.
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+---
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+## Stack Teknologi
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+- **Backend:** PHP 8.4, Laravel 13, Inertia Laravel
+- **Database:** MariaDB 10.6+ / MySQL 8+ (`db_reservasi_hotel`, user operasional `hotel_user`)
+- **Frontend:** React 19, TypeScript, `@inertiajs/react`, Tailwind CSS v4, Lucide React, SweetAlert2
+- **Build & Tooling:** Vite 8, Laravel Pint, PHPUnit 12
 
-## Learning Laravel
+---
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
+## Arsitektur Database (`database/sql/`)
 
-In addition, [Laracasts](https://laracasts.com) contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+Skema database dikelola melalui tiga file SQL utama tanpa menggunakan migrasi Schema Builder Laravel:
 
-You can also watch bite-sized lessons with real-world projects on [Laravel Learn](https://laravel.com/learn), where you will be guided through building a Laravel application from scratch while learning PHP fundamentals.
+1. `database/sql/ddl.sql`: 16 tabel relasional 3NF, constraint `CHECK` & `UNIQUE`, indeks strategis, serta partisi rentang tahun pada `log_aktivitas_reservasi`.
+2. `database/sql/object.sql`:
+   - **Stored Functions:** `fn_get_musim_id()`, `fn_hitung_tarif_malam()`
+   - **Triggers:** `trg_musim_anti_overlap_bi`, `trg_musim_anti_overlap_bu`, `trg_cek_status_kamar_bi`, `trg_sync_tagihan_kamar_ai`, `trg_sync_tagihan_kamar_au`, `trg_sync_tagihan_layanan_ai`, `trg_reservasi_status_au`
+   - **Stored Procedures:**
+     - `sp_buat_reservasi`: Mengunci baris kamar (`FOR UPDATE`), memvalidasi tanggal check-in dan status kamar (`tersedia`), serta menyimpan rincian tarif per malam pada `reservasi_tarif_malam`.
+     - `sp_tambah_layanan_reservasi`: Menambahkan layanan tambahan pada reservasi aktif dan memicu sinkronisasi `total_tagihan`.
+     - `sp_proses_pembayaran`: Memvalidasi batas waktu 2 jam, menolak pembayaran setelah lunas atau melebihi sisa tagihan (*overpayment*), dan otomatis mengubah status ke `dikonfirmasi` saat lunas.
+     - `sp_ubah_status_reservasi`: Mengatur transisi `check_in`, `check_out` (wajib lunas), dan `batal` (termasuk pelepasan slot kamar serta penandaan `refund` oleh trigger).
+   - **Event Scheduler:** `ev_batal_reservasi_kedaluwarsa` berjalan setiap 1 menit untuk mengubah reservasi `menunggu_bayar` yang melewati `batas_bayar` menjadi `kedaluwarsa`.
+   - **Views:** `v_tamu_masked`, `v_laporan_kpi_bulanan`, `v_pendapatan_layanan_detail`, `v_audit_log_lengkap`.
+3. `database/sql/seed.sql`: Data awal tipe kamar, fasilitas, 20 kamar fisik, periode musim, tarif musim, kategori layanan bertingkat, layanan tambahan, tamu, pengguna aplikasi, dan generator 5.000 data transaksi.
 
-## Agentic Development
+---
 
-Laravel's predictable structure and conventions make it ideal for AI coding agents like Claude Code, Cursor, and GitHub Copilot. Install [Laravel Boost](https://laravel.com/docs/ai) to supercharge your AI workflow:
+## Peran Pengguna & Akun Seed
 
-```bash
-composer require laravel/boost --dev
+Semua akun seed menggunakan kata sandi default: `password`.
 
-php artisan boost:install
+| Peran | Email Seed | Hak Akses Utama |
+| :--- | :--- | :--- |
+| **Admin** | `admin@hotel.test` | CRUD seluruh Data Master (Tipe Kamar, Fasilitas, Kamar Fisik, Musim & Tarif, Kategori & Layanan, Pengguna), operasional reservasi penuh, laporan KPI, dan audit log |
+| **Manager** | `manager@hotel.test` | Akses **Read-Only**: Dashboard KPI & ketersediaan kamar real-time, laporan Recursive CTE & Window Function, Audit Log, serta daftar tamu tersamar (`v_tamu_masked`) |
+| **Resepsionis** | `resepsionis@hotel.test` | Manajemen profil tamu (termasuk tamu walk-in), pencarian kamar & pembuatan reservasi, tambah layanan, proses pembayaran, check-in, check-out, dan pembatalan |
+| **Tamu** | `labib.tamu@hotel.test` / `ahmad.tamu@hotel.test` | Melengkapi profil tamu (NIK 16 digit, HP, alamat), mencari ketersediaan kamar, booking mandiri, menambah layanan, memantau countdown 2 jam, dan membayar reservasi sendiri |
+
+---
+
+## Fitur Aplikasi
+
+### Halaman Publik & Tamu
+- **Katalog Publik (`/`):** Menampilkan tarif musim berlaku saat ini, katalog tipe kamar, galeri fasilitas hotel (`public/img/`), layanan tambahan per kategori induk, dan kalender musim.
+- **Pencarian Ketersediaan Kamar (`/ketersediaan` & `/cari-kamar`):** Mengelompokkan ketersediaan per tipe kamar lengkap dengan jumlah kamar siap huni dan rincian tarif dinamis per malam.
+- **Alokasi Nomor Kamar Otomatis (Round-Robin):** `ReservasiService::pilihKamarBerikutnya()` mengalokasikan kamar tersedia berikutnya secara berurutan per tipe kamar tanpa mereset ke nomor kamar pertama, dengan retry otomatis jika terjadi konkurensi.
+
+### Operasional Transaksi (`/reservasi`)
+- Rincian tarif musim per malam dan countdown batas pembayaran 2 jam.
+- Penambahan layanan tambahan (`sp_tambah_layanan_reservasi`).
+- Pembayaran multi-metode (`tunai`, `transfer_bank`, `qris`, `kartu_kredit`) dengan validasi sisa tagihan dan cetak kwitansi (`/reservasi/{id}/kwitansi`).
+- Notifikasi popup global berbasis **SweetAlert2** (`FlashAlert.tsx`) untuk setiap aksi sukses, peringatan, maupun error `SQLSTATE 45000`.
+
+### Analitik & Laporan (`/laporan/kpi`, `/laporan/audit-log`)
+- **Ketersediaan Kamar Hari Ini:** Ringkasan real-time jumlah kamar `tersedia`, `terisi`, `kotor`, dan `perbaikan` per tipe kamar yang sinkron dengan `reservasi_tarif_malam`.
+- **KPI Bulanan:** Occupancy Rate (%), ADR, RevPAR, dan grafik pendapatan kamar bulanan dari `v_laporan_kpi_bulanan`.
+- **Pendapatan Layanan per Kategori Induk:** Menggunakan **Recursive CTE** pada `kategori_layanan`.
+- **Peringkat Tipe Kamar & Kumulatif Tahunan:** Menggunakan Window Function `RANK() OVER` dan `SUM() OVER`.
+- **Audit Log:** Menampilkan riwayat perubahan status beserta aktor (`admin`, `resepsionis`, `tamu`, atau `SYSTEM EVENT`) dengan filter status, tanggal, dan pencarian.
+
+---
+
+## Instalasi & Menjalankan Lokal
+
+### 1. Prasyarat
+- PHP >= 8.3 (disertai ekstensi `pdo_mysql`, `mbstring`, `openssl`)
+- Composer
+- Node.js & npm
+- MariaDB >= 10.6 atau MySQL >= 8.0
+
+### 2. Setup Database
+Impor ketiga file SQL secara berurutan ke MariaDB / MySQL:
+
+```sh
+mysql -u root < database/sql/ddl.sql
+mysql -u root < database/sql/object.sql
+mysql -u root < database/sql/seed.sql
 ```
 
-Boost provides your agent 15+ tools and skills that help agents build Laravel applications while following best practices.
+Pastikan Event Scheduler aktif di server database:
 
-## Contributing
+```sql
+SET GLOBAL event_scheduler = ON;
+```
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+### 3. Setup Aplikasi Laravel & Frontend
 
-## Code of Conduct
+```sh
+composer install
+cp .env.example .env
+php artisan key:generate
+npm install
+npm run build
+```
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+Pastikan konfigurasi database di `.env` sesuai:
 
-## Security Vulnerabilities
+```dotenv
+DB_CONNECTION=mysql
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_DATABASE=db_reservasi_hotel
+DB_USERNAME=hotel_user
+DB_PASSWORD=HotelApp2026!Secure
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+SESSION_DRIVER=file
+CACHE_STORE=file
+```
 
-## License
+Jalankan server pengembangan:
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+```sh
+php artisan serve
+```
+
+Untuk pengembangan frontend dengan hot-reload:
+
+```sh
+npm run dev
+```
+
+---
+
+## Pengujian & Pemeriksaan Kualitas
+
+```sh
+# Jalankan pengujian fitur PHPUnit (termasuk Stored Procedure, Trigger, dan RoleMiddleware)
+php artisan test tests/Feature/HotelReservasiTest.php
+
+# Pemeriksaan tipe TypeScript dan build produksi Vite
+npx tsc --noEmit
+npm run build
+
+# Format kode PHP sesuai standar Laravel Pint
+vendor/bin/pint --dirty --format agent
+```
